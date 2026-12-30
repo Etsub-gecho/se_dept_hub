@@ -1,4 +1,4 @@
-# Software Engineering Department Hub
+# WCU Software Engineering Nexus
 
 A lightweight, framework-free academic web application built specifically for Software Engineering students, senior mentors, teachers, and department admins using **Pure PHP 8.x (PDO)**, **MySQL (`InnoDB`, `utf8mb4`)**, **HTML5**, **CSS3**, and **Vanilla JavaScript**.
 

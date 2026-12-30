@@ -1,33 +1,20 @@
 <?php
 /**
- * Application Constants & Domain Options
- *
- * All filesystem paths are derived from __DIR__ (inside htdocs/)
- * so the app works identically on local XAMPP and InfinityFree.
+ * Application Constants & Lists
  */
 
-declare(strict_types=1);
+define('APP_NAME', 'WCU Software Engineering Nexus');
+define('APP_SHORT_NAME', 'SE Nexus');
 
-define('APP_NAME', 'Software Engineering Department Hub');
-define('APP_SHORT_NAME', 'SE Dept Hub');
-
-// Base filesystem root (htdocs/)
+// Base folder (htdocs/) and upload folder
 define('APP_ROOT', dirname(__DIR__));
 define('UPLOAD_MATERIALS_DIR', APP_ROOT . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'materials');
 
-// Upload constraints (5 MB cap stays well below InfinityFree's 10 MB limit)
+// Max upload size: 5 MB
 define('MAX_UPLOAD_BYTES', 5 * 1024 * 1024);
 
 define('ALLOWED_UPLOAD_EXTENSIONS', [
-    'pdf',
-    'doc',
-    'docx',
-    'ppt',
-    'pptx',
-    'txt',
-    'zip',
-    'png',
-    'jpg',
+    'pdf', 'doc', 'docx', 'ppt', 'pptx', 'txt', 'zip', 'png', 'jpg',
 ]);
 
 define('ROLE_LABELS', [

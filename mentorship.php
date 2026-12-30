@@ -1,51 +1,40 @@
 <?php
 /**
- * Mentorship Directory & Request Management (mentorship.php)
+ * Mentorship Directory & Requests (mentorship.php)
  *
  * Flow:
- * 1. Require authenticated approved user.
- * 2. Handle POST actions: submit mentorship request, accept/decline (with max_mentees check), mark completed.
- * 3. Fetch approved mentors with live accepted-mentee count, incoming requests, and outgoing requests.
- * 4. Render directory, incoming mentor queue, and student's sent requests.
+ * 1. Require login.
+ * 2. Handle POST: send request, withdraw pending request, accept/decline (respecting max_mentees), or mark completed.
+ * 3. Load mentor directory, incoming requests (for mentors), and user's sent requests.
  */
-
-declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/csrf.php';
 
 $user           = require_login();
 $pdo            = get_pdo();
-$is_mentor_role = in_array($user['role'], ['teacher', 'senior_mentor'], true);
+$is_mentor_role = ($user['role'] === 'teacher' || $user['role'] === 'senior_mentor');
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     require_csrf('mentorship.php');
-    $action = (string) ($_POST['action'] ?? '');
+    $action = $_POST['action'] ?? '';
 
     if ($action === 'request_mentorship') {
-        $mentor_id      = filter_var($_POST['mentor_id'] ?? 0, FILTER_VALIDATE_INT);
-        $topic          = trim((string) ($_POST['topic'] ?? ''));
-        $preferred_slot = trim((string) ($_POST['preferred_slot'] ?? ''));
-        $message        = trim((string) ($_POST['message'] ?? ''));
+        $mentor_id      = (int) ($_POST['mentor_id'] ?? 0);
+        $topic          = trim($_POST['topic'] ?? '');
+        $preferred_slot = trim($_POST['preferred_slot'] ?? '');
+        $message        = trim($_POST['message'] ?? '');
 
-        if ($mentor_id === false || $mentor_id <= 0 || $mentor_id === (int) $user['id']) {
+        if ($mentor_id <= 0 || $mentor_id === (int) $user['id']) {
             set_flash('error', 'Please select a valid mentor.');
             redirect('mentorship.php');
         }
-        if ($topic === '' || mb_strlen($topic) > 200) {
-            set_flash('error', 'Please enter a mentorship topic (max 200 characters).');
-            redirect('mentorship.php');
-        }
-        if ($preferred_slot === '' || mb_strlen($preferred_slot) > 120) {
-            set_flash('error', 'Please enter a preferred day/time slot.');
-            redirect('mentorship.php');
-        }
-        if ($message === '') {
-            set_flash('error', 'Please write a short introduction and what help you need.');
+        if ($topic === '' || $preferred_slot === '' || $message === '') {
+            set_flash('error', 'Please fill in topic, preferred slot, and message.');
             redirect('mentorship.php');
         }
 
-        // Verify mentor exists, is accepting, and has capacity
+        // Check mentor exists, is accepting, and still has free slots
         $m_stmt = $pdo->prepare(
             "SELECT u.id, u.full_name, mp.max_mentees, mp.is_accepting,
                     (SELECT COUNT(*) FROM mentorship_requests mr WHERE mr.mentor_id = u.id AND mr.status = 'accepted') AS accepted_count
@@ -57,28 +46,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $m_stmt->execute([$mentor_id]);
         $mentor = $m_stmt->fetch();
 
-        if (!$mentor) {
-            set_flash('error', 'Selected mentor is unavailable.');
-            redirect('mentorship.php');
-        }
-        if ((int) $mentor['is_accepting'] !== 1) {
-            set_flash('warning', $mentor['full_name'] . ' is currently not accepting new mentees.');
+        if (!$mentor || !$mentor['is_accepting']) {
+            set_flash('warning', 'This mentor is currently not accepting requests.');
             redirect('mentorship.php');
         }
         if ((int) $mentor['accepted_count'] >= (int) $mentor['max_mentees']) {
-            set_flash('warning', $mentor['full_name'] . ' has reached their maximum mentee capacity.');
+            set_flash('warning', $mentor['full_name'] . ' has reached max mentee capacity.');
             redirect('mentorship.php');
         }
 
-        // Prevent duplicate open pending/accepted request with same mentor
+        // Avoid duplicate open request with same mentor
         $dup = $pdo->prepare(
-            "SELECT id FROM mentorship_requests
-             WHERE mentee_id = ? AND mentor_id = ? AND status IN ('pending', 'accepted')
-             LIMIT 1"
+            "SELECT id FROM mentorship_requests WHERE mentee_id = ? AND mentor_id = ? AND status IN ('pending', 'accepted') LIMIT 1"
         );
         $dup->execute([(int) $user['id'], $mentor_id]);
         if ($dup->fetch()) {
-            set_flash('warning', 'You already have an active or pending mentorship request with ' . $mentor['full_name'] . '.');
+            set_flash('warning', 'You already have an active or pending request with ' . $mentor['full_name'] . '.');
             redirect('mentorship.php');
         }
 
@@ -93,107 +76,68 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if ($action === 'respond_request' && $is_mentor_role) {
-        $request_id   = filter_var($_POST['request_id'] ?? 0, FILTER_VALIDATE_INT);
-        $decision     = (string) ($_POST['decision'] ?? '');
-        $mentor_reply = trim((string) ($_POST['mentor_reply'] ?? ''));
+        $request_id   = (int) ($_POST['request_id'] ?? 0);
+        $decision     = $_POST['decision'] ?? '';
+        $mentor_reply = trim($_POST['mentor_reply'] ?? '');
 
-        if ($request_id === false || $request_id <= 0 || !in_array($decision, ['accept', 'decline'], true)) {
-            set_flash('error', 'Invalid mentorship action.');
+        if ($request_id <= 0 || ($decision !== 'accept' && $decision !== 'decline')) {
+            set_flash('error', 'Invalid action.');
             redirect('mentorship.php');
         }
 
-        try {
-            $pdo->beginTransaction();
+        // Make sure request belongs to this mentor and is still pending
+        $req_stmt = $pdo->prepare('SELECT id, status FROM mentorship_requests WHERE id = ? AND mentor_id = ? LIMIT 1');
+        $req_stmt->execute([$request_id, (int) $user['id']]);
+        $req = $req_stmt->fetch();
 
-            $req_stmt = $pdo->prepare(
-                "SELECT id, status FROM mentorship_requests WHERE id = ? AND mentor_id = ? FOR UPDATE"
-            );
-            $req_stmt->execute([$request_id, (int) $user['id']]);
-            $req = $req_stmt->fetch();
+        if (!$req || $req['status'] !== 'pending') {
+            set_flash('error', 'Request not found or already handled.');
+            redirect('mentorship.php');
+        }
 
-            if (!$req || $req['status'] !== 'pending') {
-                $pdo->rollBack();
-                set_flash('error', 'Request not found or already processed.');
+        if ($decision === 'accept') {
+            $mp_stmt = $pdo->prepare('SELECT max_mentees FROM mentor_profiles WHERE user_id = ? LIMIT 1');
+            $mp_stmt->execute([(int) $user['id']]);
+            $mp          = $mp_stmt->fetch();
+            $max_mentees = $mp ? (int) $mp['max_mentees'] : 5;
+
+            $cnt_stmt = $pdo->prepare("SELECT COUNT(*) FROM mentorship_requests WHERE mentor_id = ? AND status = 'accepted'");
+            $cnt_stmt->execute([(int) $user['id']]);
+            $active_count = (int) $cnt_stmt->fetchColumn();
+
+            if ($active_count >= $max_mentees) {
+                set_flash('error', 'Cannot accept: you reached your max mentees limit (' . $max_mentees . ').');
                 redirect('mentorship.php');
             }
-
-            if ($decision === 'accept') {
-                $mp_stmt = $pdo->prepare('SELECT max_mentees FROM mentor_profiles WHERE user_id = ? FOR UPDATE');
-                $mp_stmt->execute([(int) $user['id']]);
-                $mp = $mp_stmt->fetch();
-                $max_mentees = $mp ? (int) $mp['max_mentees'] : 5;
-
-                $cnt_stmt = $pdo->prepare("SELECT COUNT(*) FROM mentorship_requests WHERE mentor_id = ? AND status = 'accepted'");
-                $cnt_stmt->execute([(int) $user['id']]);
-                $active_count = (int) $cnt_stmt->fetchColumn();
-
-                if ($active_count >= $max_mentees) {
-                    $pdo->rollBack();
-                    set_flash('error', 'Cannot accept: you have reached your max mentees limit (' . $max_mentees . '). Mark an existing mentorship completed or raise your limit in Profile.');
-                    redirect('mentorship.php');
-                }
-            }
-
-            $new_status = $decision === 'accept' ? 'accepted' : 'declined';
-            $upd = $pdo->prepare('UPDATE mentorship_requests SET status = ?, mentor_reply = ? WHERE id = ?');
-            $upd->execute([$new_status, $mentor_reply !== '' ? $mentor_reply : null, $request_id]);
-
-            $pdo->commit();
-            set_flash('success', $decision === 'accept' ? 'Mentorship request accepted! Thread opened.' : 'Mentorship request declined.');
-        } catch (Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            error_log('Mentorship respond error: ' . $e->getMessage());
-            set_flash('error', 'Could not process mentorship request.');
         }
+
+        $new_status = $decision === 'accept' ? 'accepted' : 'declined';
+        $upd = $pdo->prepare('UPDATE mentorship_requests SET status = ?, mentor_reply = ? WHERE id = ?');
+        $upd->execute([$new_status, $mentor_reply !== '' ? $mentor_reply : null, $request_id]);
+
+        set_flash('success', $decision === 'accept' ? 'Mentorship accepted! Thread opened.' : 'Mentorship declined.');
         redirect('mentorship.php');
     }
 
     if ($action === 'complete_request' && $is_mentor_role) {
-        $request_id = filter_var($_POST['request_id'] ?? 0, FILTER_VALIDATE_INT);
-        if ($request_id === false || $request_id <= 0) {
-            set_flash('error', 'Invalid request ID.');
-            redirect('mentorship.php');
-        }
-
-        $upd = $pdo->prepare(
-            "UPDATE mentorship_requests SET status = 'completed'
-             WHERE id = ? AND mentor_id = ? AND status = 'accepted'"
-        );
-        $upd->execute([$request_id, (int) $user['id']]);
-
-        set_flash('success', 'Mentorship marked as completed. Your mentee slot is now free.');
+        $request_id = (int) ($_POST['request_id'] ?? 0);
+        $pdo->prepare("UPDATE mentorship_requests SET status = 'completed' WHERE id = ? AND mentor_id = ? AND status = 'accepted'")
+            ->execute([$request_id, (int) $user['id']]);
+        set_flash('success', 'Mentorship marked as completed.');
         redirect('mentorship.php');
     }
 
     if ($action === 'cancel_request') {
-        $request_id = filter_var($_POST['request_id'] ?? 0, FILTER_VALIDATE_INT);
-        if ($request_id === false || $request_id <= 0) {
-            set_flash('error', 'Invalid mentorship request ID.');
-            redirect('mentorship.php');
-        }
-
-        $del = $pdo->prepare(
-            "DELETE FROM mentorship_requests
-             WHERE id = ? AND mentee_id = ? AND status = 'pending'"
-        );
+        $request_id = (int) ($_POST['request_id'] ?? 0);
+        $del = $pdo->prepare("DELETE FROM mentorship_requests WHERE id = ? AND mentee_id = ? AND status = 'pending'");
         $del->execute([$request_id, (int) $user['id']]);
-
-        if ($del->rowCount() > 0) {
-            set_flash('info', 'Pending mentorship request withdrawn.');
-        } else {
-            set_flash('error', 'Request not found or can no longer be cancelled.');
-        }
+        set_flash($del->rowCount() > 0 ? 'info' : 'error', $del->rowCount() > 0 ? 'Pending request withdrawn.' : 'Cannot cancel this request.');
         redirect('mentorship.php');
     }
-
-    set_flash('error', 'Invalid mentorship operation.');
-    redirect('mentorship.php');
 }
 
-// Fetch Mentor Directory
-$role_filter = trim((string) ($_GET['role'] ?? ''));
+// Load Mentor Directory
+$role_filter = trim($_GET['role'] ?? '');
 $mentor_sql  = "SELECT u.id, u.full_name, u.role, u.year_level, u.bio, u.skills,
                        mp.specialty_tracks, mp.office_hours, mp.max_mentees, mp.is_accepting,
                        (SELECT COUNT(*) FROM mentorship_requests mr WHERE mr.mentor_id = u.id AND mr.status = 'accepted') AS accepted_count
@@ -202,7 +146,7 @@ $mentor_sql  = "SELECT u.id, u.full_name, u.role, u.year_level, u.bio, u.skills,
                 WHERE u.approval_status = 'approved' AND u.role IN ('teacher', 'senior_mentor')";
 
 $mentor_params = [];
-if (in_array($role_filter, ['teacher', 'senior_mentor'], true)) {
+if ($role_filter === 'teacher' || $role_filter === 'senior_mentor') {
     $mentor_sql .= ' AND u.role = ?';
     $mentor_params[] = $role_filter;
 } else {
@@ -214,21 +158,21 @@ $mentor_stmt = $pdo->prepare($mentor_sql);
 $mentor_stmt->execute($mentor_params);
 $mentors = $mentor_stmt->fetchAll();
 
-// Fetch Incoming Requests (for teachers & senior mentors)
+// Incoming requests for teachers / senior mentors
 $incoming_requests = [];
 if ($is_mentor_role) {
     $in_stmt = $pdo->prepare(
-        'SELECT mr.*, u.full_name AS mentee_name, u.year_level AS mentee_year, u.skills AS mentee_skills
+        "SELECT mr.*, u.full_name AS mentee_name, u.year_level AS mentee_year, u.skills AS mentee_skills
          FROM mentorship_requests mr
          JOIN users u ON u.id = mr.mentee_id
          WHERE mr.mentor_id = ?
-         ORDER BY (mr.status = \'pending\') DESC, (mr.status = \'accepted\') DESC, mr.created_at DESC'
+         ORDER BY (mr.status = 'pending') DESC, mr.created_at DESC"
     );
     $in_stmt->execute([(int) $user['id']]);
     $incoming_requests = $in_stmt->fetchAll();
 }
 
-// Fetch Outgoing Requests (sent by current user)
+// Outgoing requests sent by current user
 $out_stmt = $pdo->prepare(
     'SELECT mr.*, u.full_name AS mentor_name, u.role AS mentor_role
      FROM mentorship_requests mr
@@ -243,10 +187,10 @@ $page_title = 'Mentorship';
 require __DIR__ . '/includes/header.php';
 ?>
 
-<div class="page-header stage-in" style="--stage-i: 0;">
+<div class="page-header">
     <div>
         <h1>SE Mentorship Hub</h1>
-        <p>Connect with Software Engineering teachers and senior mentors for academic &amp; project guidance.</p>
+        <p>Connect with Software Engineering teachers and senior student mentors.</p>
     </div>
     <?php if ($is_mentor_role): ?>
         <a href="profile.php" class="btn btn-outline btn-sm">Edit My Mentor Settings</a>
@@ -254,30 +198,25 @@ require __DIR__ . '/includes/header.php';
 </div>
 
 <?php if ($is_mentor_role): ?>
-    <section class="card stage-in" style="margin-bottom: 1.5rem; --stage-i: 1;">
+    <section class="card fade-in" style="margin-bottom: 20px;">
         <div class="card-header">
             <h2 class="card-title">Incoming Mentorship Requests</h2>
             <span class="badge badge-neutral"><?= count($incoming_requests) ?> total</span>
         </div>
 
         <?php if (empty($incoming_requests)): ?>
-            <div class="empty-state">
-                <strong>No incoming mentorship requests yet.</strong>
-                <p>Students can request sessions with you from the mentor directory below.</p>
-            </div>
+            <div class="empty-state"><strong>No incoming requests yet.</strong></div>
         <?php else: ?>
             <div class="stack">
                 <?php foreach ($incoming_requests as $req): ?>
-                    <article class="card" style="padding: 1rem;">
+                    <article class="card" style="padding: 14px;">
                         <div class="card-header">
                             <div>
                                 <strong><?= e($req['topic']) ?></strong>
                                 <div class="card-meta">
-                                    <span>From: <strong><?= e($req['mentee_name']) ?></strong></span>
-                                    <?php if ($req['mentee_year'] !== null): ?>
-                                        <span>&middot; Year <?= (int) $req['mentee_year'] ?></span>
-                                    <?php endif; ?>
-                                    <span>&middot; Preferred slot: <?= e($req['preferred_slot']) ?></span>
+                                    From <strong><?= e($req['mentee_name']) ?></strong>
+                                    <?= $req['mentee_year'] ? ' · Year ' . (int) $req['mentee_year'] : '' ?>
+                                    · Slot: <?= e($req['preferred_slot']) ?>
                                 </div>
                             </div>
                             <span class="badge badge-<?= e($req['status']) ?>"><?= e(ucfirst($req['status'])) ?></span>
@@ -286,32 +225,26 @@ require __DIR__ . '/includes/header.php';
                         <p class="small"><?= nl2br(e($req['message'])) ?></p>
 
                         <?php if (!empty($req['mentee_skills'])): ?>
-                            <div class="small text-muted" style="margin-bottom: 0.65rem;">
-                                <strong>Student Skills:</strong> <?= e($req['mentee_skills']) ?>
-                            </div>
+                            <div class="small text-muted" style="margin-bottom: 8px;"><strong>Skills:</strong> <?= e($req['mentee_skills']) ?></div>
                         <?php endif; ?>
 
                         <?php if ($req['status'] === 'pending'): ?>
-                            <form method="post" action="mentorship.php" style="margin-top: 0.6rem;">
+                            <form method="post" action="mentorship.php">
                                 <?= csrf_field() ?>
                                 <input type="hidden" name="action" value="respond_request">
                                 <input type="hidden" name="request_id" value="<?= (int) $req['id'] ?>">
-
-                                <div class="form-group" style="margin-bottom: 0.6rem;">
-                                    <input type="text" name="mentor_reply" class="form-control"
-                                           placeholder="Optional reply or meeting room note...">
+                                <div class="form-group" style="margin-bottom: 8px;">
+                                    <input type="text" name="mentor_reply" class="form-control" placeholder="Optional reply...">
                                 </div>
                                 <div class="row-actions">
-                                    <button type="submit" name="decision" value="accept" class="btn btn-success btn-sm">Accept Request</button>
-                                    <button type="submit" name="decision" value="decline" class="btn btn-danger btn-sm"
-                                            data-confirm="Decline this mentorship request?">Decline</button>
+                                    <button type="submit" name="decision" value="accept" class="btn btn-success btn-sm">Accept</button>
+                                    <button type="submit" name="decision" value="decline" class="btn btn-danger btn-sm" data-confirm="Decline this request?">Decline</button>
                                 </div>
                             </form>
                         <?php elseif ($req['status'] === 'accepted'): ?>
                             <div class="row-actions">
                                 <a href="mentorship_chat.php?id=<?= (int) $req['id'] ?>" class="btn btn-primary btn-sm">Open Thread</a>
-                                <form method="post" action="mentorship.php" class="inline-form"
-                                      data-confirm="Mark this mentorship as completed? This frees up one mentee slot.">
+                                <form method="post" action="mentorship.php" class="inline-form" data-confirm="Mark this mentorship completed?">
                                     <?= csrf_field() ?>
                                     <input type="hidden" name="action" value="complete_request">
                                     <input type="hidden" name="request_id" value="<?= (int) $req['id'] ?>">
@@ -329,7 +262,7 @@ require __DIR__ . '/includes/header.php';
 <?php endif; ?>
 
 <?php if (!empty($outgoing_requests)): ?>
-    <section class="card stage-in" style="margin-bottom: 1.5rem; --stage-i: 2;">
+    <section class="card fade-in" style="margin-bottom: 20px;">
         <div class="card-header">
             <h2 class="card-title">My Sent Mentorship Requests</h2>
         </div>
@@ -342,7 +275,7 @@ require __DIR__ . '/includes/header.php';
                         <th>Preferred Slot</th>
                         <th>Status</th>
                         <th>Mentor Reply</th>
-                        <th>Thread / Action</th>
+                        <th>Action</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -357,20 +290,19 @@ require __DIR__ . '/includes/header.php';
                             <td><span class="badge badge-<?= e($out['status']) ?>"><?= e(ucfirst($out['status'])) ?></span></td>
                             <td class="small text-muted"><?= e($out['mentor_reply'] ?? '—') ?></td>
                             <td>
-                                <?php if (in_array($out['status'], ['accepted', 'completed'], true)): ?>
+                                <?php if ($out['status'] === 'accepted' || $out['status'] === 'completed'): ?>
                                     <a href="mentorship_chat.php?id=<?= (int) $out['id'] ?>" class="btn btn-primary btn-sm">
                                         <?= $out['status'] === 'accepted' ? 'Open Chat' : 'View Archive' ?>
                                     </a>
                                 <?php elseif ($out['status'] === 'pending'): ?>
-                                    <form method="post" action="mentorship.php" class="inline-form"
-                                          data-confirm="Withdraw this pending mentorship request?">
+                                    <form method="post" action="mentorship.php" class="inline-form" data-confirm="Withdraw this pending request?">
                                         <?= csrf_field() ?>
                                         <input type="hidden" name="action" value="cancel_request">
                                         <input type="hidden" name="request_id" value="<?= (int) $out['id'] ?>">
                                         <button type="submit" class="btn btn-danger btn-sm">Cancel</button>
                                     </form>
                                 <?php else: ?>
-                                    <span class="small text-light">—</span>
+                                    <span class="small text-muted">—</span>
                                 <?php endif; ?>
                             </td>
                         </tr>
@@ -382,7 +314,7 @@ require __DIR__ . '/includes/header.php';
 <?php endif; ?>
 
 <section>
-    <div class="page-header" style="margin-bottom: 0.9rem;">
+    <div class="page-header" style="margin-bottom: 12px;">
         <h2 class="section-title" style="margin: 0;">Mentor Directory</h2>
         <div class="row-actions">
             <a href="mentorship.php" class="btn btn-sm <?= $role_filter === '' ? 'btn-primary' : 'btn-outline' ?>">All</a>
@@ -392,52 +324,43 @@ require __DIR__ . '/includes/header.php';
     </div>
 
     <div class="filter-bar">
-        <label for="mentor-live-search">Quick Filter Mentors</label>
+        <label for="mentor-live-search">Search Mentors</label>
         <input type="text" id="mentor-live-search" class="form-control"
-               placeholder="Search by mentor name, specialty track, or skill..."
+               placeholder="Filter by name, specialty track, or skill..."
                data-live-filter="#mentor-directory-grid" data-empty-notice="#mentor-filter-empty">
     </div>
 
     <?php if (empty($mentors)): ?>
-        <div class="empty-state">
-            <strong>No mentors found for this filter.</strong>
-        </div>
+        <div class="empty-state"><strong>No mentors found.</strong></div>
     <?php else: ?>
         <div id="mentor-directory-grid" class="grid-2">
-            <?php $m_idx = 0; foreach ($mentors as $m):
+            <?php foreach ($mentors as $m):
                 $accepted = (int) $m['accepted_count'];
                 $max      = (int) $m['max_mentees'];
-                $has_slot = ((int) $m['is_accepting'] === 1) && ($accepted < $max);
+                $has_slot = $m['is_accepting'] && ($accepted < $max);
                 $is_self  = ((int) $m['id'] === (int) $user['id']);
-                $filter_blob = $m['full_name'] . ' ' . $m['specialty_tracks'] . ' ' . ($m['skills'] ?? '') . ' ' . role_label($m['role']);
+                $search_text = $m['full_name'] . ' ' . $m['specialty_tracks'] . ' ' . ($m['skills'] ?? '');
             ?>
-                <article class="card card-interactive scroll-stage" style="--stage-i: <?= min($m_idx++, 5) ?>;" data-filter-item data-filter-text="<?= e($filter_blob) ?>">
+                <article class="card" data-filter-item data-filter-text="<?= e($search_text) ?>">
                     <div class="card-header">
-                        <div class="row-actions" style="gap: 0.75rem;">
-                            <span class="avatar-circle"><?= e(user_initials($m['full_name'])) ?></span>
-                            <div>
-                                <h3 class="card-title"><?= e($m['full_name']) ?></h3>
-                                <div class="card-meta">
-                                    <span class="badge badge-role-<?= e($m['role']) ?>"><?= e(role_label($m['role'])) ?></span>
-                                    <?php if ($m['year_level'] !== null): ?>
-                                        <span>Year <?= (int) $m['year_level'] ?></span>
-                                    <?php endif; ?>
-                                </div>
+                        <div>
+                            <h3 class="card-title"><?= e($m['full_name']) ?></h3>
+                            <div class="card-meta">
+                                <span class="badge badge-role-<?= e($m['role']) ?>"><?= e(role_label($m['role'])) ?></span>
+                                <?= $m['year_level'] ? ' · Year ' . (int) $m['year_level'] : '' ?>
                             </div>
                         </div>
                         <div style="text-align: right;">
                             <span class="badge <?= $has_slot ? 'badge-approved' : 'badge-neutral' ?>">
-                                <?= $has_slot ? 'Accepting' : ((int) $m['is_accepting'] === 0 ? 'Paused' : 'Full') ?>
+                                <?= $has_slot ? 'Accepting' : ($m['is_accepting'] ? 'Full' : 'Paused') ?>
                             </span>
-                            <div class="small text-muted" style="margin-top: 0.25rem;">
-                                Capacity: <strong><?= $accepted ?> / <?= $max ?></strong>
-                            </div>
+                            <div class="small text-muted">Capacity: <strong><?= $accepted ?> / <?= $max ?></strong></div>
                         </div>
                     </div>
 
-                    <p class="small" style="margin: 0.35rem 0;">
-                        <strong>Tracks:</strong> <?= e($m['specialty_tracks'] !== '' ? $m['specialty_tracks'] : 'General SE') ?><br>
-                        <strong>Office Hours:</strong> <?= e($m['office_hours'] !== '' ? $m['office_hours'] : 'By appointment') ?>
+                    <p class="small">
+                        <strong>Tracks:</strong> <?= e($m['specialty_tracks'] ?: 'General SE') ?><br>
+                        <strong>Office Hours:</strong> <?= e($m['office_hours'] ?: 'By appointment') ?>
                     </p>
 
                     <?php if (!empty($m['bio'])): ?>
@@ -446,39 +369,38 @@ require __DIR__ . '/includes/header.php';
 
                     <?php if (!empty($m['skills'])): ?>
                         <div class="tag-list">
-                            <?php foreach (array_filter(array_map('trim', explode(',', $m['skills']))) as $skill): ?>
-                                <span class="tag"><?= e($skill) ?></span>
+                            <?php foreach (explode(',', $m['skills']) as $skill): ?>
+                                <?php if (trim($skill) !== ''): ?>
+                                    <span class="tag"><?= e(trim($skill)) ?></span>
+                                <?php endif; ?>
                             <?php endforeach; ?>
                         </div>
                     <?php endif; ?>
 
                     <div class="card-footer">
                         <?php if ($is_self): ?>
-                            <span class="small text-light">This is your mentor profile.</span>
+                            <span class="small text-muted">This is your profile.</span>
                         <?php elseif (!$has_slot): ?>
-                            <span class="small text-muted">Currently unavailable for new requests.</span>
+                            <span class="small text-muted">Unavailable for new requests.</span>
                         <?php else: ?>
                             <details style="width: 100%;">
                                 <summary class="btn btn-primary btn-sm">Request Mentorship</summary>
-                                <form method="post" action="mentorship.php" style="margin-top: 0.85rem;">
+                                <form method="post" action="mentorship.php" style="margin-top: 12px;">
                                     <?= csrf_field() ?>
                                     <input type="hidden" name="action" value="request_mentorship">
                                     <input type="hidden" name="mentor_id" value="<?= (int) $m['id'] ?>">
 
                                     <div class="form-group">
-                                        <label for="topic-<?= (int) $m['id'] ?>">Topic</label>
-                                        <input type="text" id="topic-<?= (int) $m['id'] ?>" name="topic" class="form-control"
-                                               required maxlength="200" placeholder="e.g., SE301 Normalization Help">
+                                        <label>Topic</label>
+                                        <input type="text" name="topic" class="form-control" required maxlength="200">
                                     </div>
                                     <div class="form-group">
-                                        <label for="slot-<?= (int) $m['id'] ?>">Preferred Time Slot</label>
-                                        <input type="text" id="slot-<?= (int) $m['id'] ?>" name="preferred_slot" class="form-control"
-                                               required maxlength="120" placeholder="e.g., Wednesday 2:30 PM">
+                                        <label>Preferred Time Slot</label>
+                                        <input type="text" name="preferred_slot" class="form-control" required maxlength="120">
                                     </div>
                                     <div class="form-group">
-                                        <label for="msg-<?= (int) $m['id'] ?>">Message</label>
-                                        <textarea id="msg-<?= (int) $m['id'] ?>" name="message" class="form-control"
-                                                  required placeholder="Briefly describe what you want to work on..."></textarea>
+                                        <label>Message</label>
+                                        <textarea name="message" class="form-control" required></textarea>
                                     </div>
                                     <button type="submit" class="btn btn-accent btn-sm">Send Request</button>
                                 </form>
@@ -488,8 +410,8 @@ require __DIR__ . '/includes/header.php';
                 </article>
             <?php endforeach; ?>
         </div>
-        <div id="mentor-filter-empty" class="empty-state is-hidden" style="margin-top: 1rem;">
-            <strong>No mentors match your search text.</strong>
+        <div id="mentor-filter-empty" class="empty-state is-hidden" style="margin-top: 14px;">
+            <strong>No mentors match your search.</strong>
         </div>
     <?php endif; ?>
 </section>

@@ -1,23 +1,19 @@
 <?php
 /**
- * Mentorship Thread Conversation Page (mentorship_chat.php)
+ * Mentorship Thread Conversation (mentorship_chat.php)
  *
  * Flow:
- * 1. Require authenticated approved user.
- * 2. Validate request id and confirm user is either mentor or mentee on an accepted/completed request.
- * 3. Handle POST message submission (only when status === 'accepted').
- * 4. Fetch messages chronologically and render thread UI.
+ * 1. Require login and verify user is either the mentor or mentee on this request.
+ * 2. Allow posting messages when status is 'accepted'; show archive read-only if 'completed'.
  */
-
-declare(strict_types=1);
 
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/csrf.php';
 
 $user       = require_login();
-$request_id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
+$request_id = (int) ($_GET['id'] ?? 0);
 
-if ($request_id === false || $request_id === null || $request_id <= 0) {
+if ($request_id <= 0) {
     set_flash('error', 'Invalid mentorship thread.');
     redirect('mentorship.php');
 }
@@ -25,8 +21,8 @@ if ($request_id === false || $request_id === null || $request_id <= 0) {
 $pdo  = get_pdo();
 $stmt = $pdo->prepare(
     'SELECT mr.*,
-            mentee.full_name AS mentee_name, mentee.role AS mentee_role, mentee.year_level AS mentee_year,
-            mentor.full_name AS mentor_name, mentor.role AS mentor_role
+            mentee.full_name AS mentee_name,
+            mentor.full_name AS mentor_name
      FROM mentorship_requests mr
      JOIN users mentee ON mentee.id = mr.mentee_id
      JOIN users mentor ON mentor.id = mr.mentor_id
@@ -41,14 +37,13 @@ if (!$req) {
     redirect('mentorship.php');
 }
 
-$is_participant = ((int) $req['mentee_id'] === (int) $user['id']) || ((int) $req['mentor_id'] === (int) $user['id']);
-if (!$is_participant) {
-    set_flash('error', 'You do not have permission to view this mentorship thread.');
+if ((int) $req['mentee_id'] !== (int) $user['id'] && (int) $req['mentor_id'] !== (int) $user['id']) {
+    set_flash('error', 'Access denied to this mentorship thread.');
     redirect('mentorship.php');
 }
 
-if (!in_array($req['status'], ['accepted', 'completed'], true)) {
-    set_flash('warning', 'Mentorship messaging becomes available once the request is accepted.');
+if ($req['status'] !== 'accepted' && $req['status'] !== 'completed') {
+    set_flash('warning', 'Chat opens only after the mentor accepts the request.');
     redirect('mentorship.php');
 }
 
@@ -56,19 +51,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     require_csrf('mentorship_chat.php?id=' . $request_id);
 
     if ($req['status'] !== 'accepted') {
-        set_flash('warning', 'This mentorship is already completed; messaging is closed.');
+        set_flash('warning', 'This mentorship is completed and read-only.');
         redirect('mentorship_chat.php?id=' . $request_id);
     }
 
-    $message_text = trim((string) ($_POST['message_text'] ?? ''));
-    if ($message_text === '' || mb_strlen($message_text) > 2000) {
-        set_flash('error', 'Please enter a message (1 to 2000 characters).');
+    $message_text = trim($_POST['message_text'] ?? '');
+    if ($message_text === '' || strlen($message_text) > 2000) {
+        set_flash('error', 'Please enter a message (max 2000 characters).');
         redirect('mentorship_chat.php?id=' . $request_id);
     }
 
-    $ins = $pdo->prepare(
-        'INSERT INTO mentorship_messages (request_id, sender_id, message_text) VALUES (?, ?, ?)'
-    );
+    $ins = $pdo->prepare('INSERT INTO mentorship_messages (request_id, sender_id, message_text) VALUES (?, ?, ?)');
     $ins->execute([$request_id, (int) $user['id'], $message_text]);
 
     redirect('mentorship_chat.php?id=' . $request_id);
@@ -88,14 +81,10 @@ $page_title = 'Mentorship Thread';
 require __DIR__ . '/includes/header.php';
 ?>
 
-<div class="page-header stage-in" style="--stage-i: 0;">
+<div class="page-header">
     <div>
         <h1><?= e($req['topic']) ?></h1>
-        <p>
-            Mentor: <strong><?= e($req['mentor_name']) ?></strong>
-            &middot; Mentee: <strong><?= e($req['mentee_name']) ?></strong>
-            &middot; Preferred Slot: <?= e($req['preferred_slot']) ?>
-        </p>
+        <p>Mentor: <strong><?= e($req['mentor_name']) ?></strong> &middot; Mentee: <strong><?= e($req['mentee_name']) ?></strong></p>
     </div>
     <div class="row-actions">
         <span class="badge badge-<?= e($req['status']) ?>"><?= e(ucfirst($req['status'])) ?></span>
@@ -103,29 +92,23 @@ require __DIR__ . '/includes/header.php';
     </div>
 </div>
 
-<div class="card stage-in" style="--stage-i: 1;">
-    <div style="margin-bottom: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--border);">
+<div class="card fade-in">
+    <div style="margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border);">
         <div class="small text-muted"><strong>Initial Request:</strong></div>
-        <p style="margin: 0.25rem 0 0;"><?= nl2br(e($req['message'])) ?></p>
+        <p style="margin: 4px 0 0;"><?= nl2br(e($req['message'])) ?></p>
         <?php if (!empty($req['mentor_reply'])): ?>
-            <div class="small text-muted" style="margin-top: 0.5rem;">
-                <strong>Mentor Reply:</strong> <?= e($req['mentor_reply']) ?>
-            </div>
+            <p class="small text-muted" style="margin: 6px 0 0;"><strong>Mentor Reply:</strong> <?= e($req['mentor_reply']) ?></p>
         <?php endif; ?>
     </div>
 
     <div class="chat-thread">
         <?php if (empty($messages)): ?>
-            <div class="empty-state">
-                <strong>No messages yet.</strong>
-                <p>Send the first follow-up message below to coordinate your session.</p>
-            </div>
+            <div class="empty-state"><strong>No messages yet.</strong> Send the first message below.</div>
         <?php else: ?>
-            <?php foreach ($messages as $msg_idx => $msg):
+            <?php foreach ($messages as $msg):
                 $is_self = ((int) $msg['sender_id'] === (int) $user['id']);
             ?>
-                <div class="chat-bubble stage-slide <?= $is_self ? 'chat-bubble-self' : 'chat-bubble-other' ?>"
-                     style="--stage-i: <?= min($msg_idx, 8) ?>;">
+                <div class="chat-bubble <?= $is_self ? 'chat-bubble-self' : '' ?>">
                     <div class="chat-meta">
                         <strong><?= e($is_self ? 'You' : $msg['sender_name']) ?></strong>
                         <span class="badge badge-role-<?= e($msg['sender_role']) ?>"><?= e(role_label($msg['sender_role'])) ?></span>
@@ -142,15 +125,12 @@ require __DIR__ . '/includes/header.php';
             <?= csrf_field() ?>
             <div class="form-group">
                 <label for="chat-message">Write a Message</label>
-                <textarea id="chat-message" name="message_text" class="form-control" required maxlength="2000"
-                          placeholder="Share questions, meeting links, or lab progress..."></textarea>
+                <textarea id="chat-message" name="message_text" class="form-control" required maxlength="2000"></textarea>
             </div>
             <button type="submit" class="btn btn-primary">Send Message</button>
         </form>
     <?php else: ?>
-        <div class="alert alert-info" style="margin-bottom: 0;">
-            <span>This mentorship session has been marked completed. The conversation archive remains read-only.</span>
-        </div>
+        <div class="alert alert-info" style="margin-bottom: 0;">This mentorship is completed (read-only archive).</div>
     <?php endif; ?>
 </div>
 

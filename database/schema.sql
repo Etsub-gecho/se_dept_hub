@@ -1,5 +1,5 @@
 -- =============================================================================
--- Software Engineering Department Hub - Database Schema & Seed Data
+-- WCU Software Engineering Nexus - Database Schema & Seed Data
 -- Engine: InnoDB | Charset: utf8mb4 | Collation: utf8mb4_unicode_ci
 --
 -- Hosting Notes:
@@ -277,7 +277,7 @@ INSERT INTO answers (id, question_id, author_id, body, is_verified, created_at) 
 (3, 2, 6, 'If a column is defined NOT NULL, MySQL cannot set it to NULL when the parent course row is deleted, so InnoDB rejects the foreign key constraint.', 0, '2026-09-10 16:00:00');
 
 INSERT INTO announcements (id, author_id, title, body, target_year, target_role, is_pinned, created_at) VALUES
-(1, 1, 'Welcome to the SE Department Hub — Academic Year 2026', 'All department resources, mentorship requests, and Q&A threads are hosted here. Remember that student-uploaded materials require teacher or admin approval before appearing publicly.', NULL, 'all', 1, '2026-09-02 08:00:00'),
+(1, 1, 'Welcome to WCU Software Engineering Nexus — Academic Year 2026', 'All department resources, mentorship requests, and Q&A threads are hosted here. Remember that student-uploaded materials require teacher or admin approval before appearing publicly.', NULL, 'all', 1, '2026-09-02 08:00:00'),
 (2, 1, 'Year 2 OOP & Algorithms Lab Check-ins', 'Year 2 students: Lab section groups and senior mentor office hours for SE202 and SE204 are now open on the Mentorship page.', 2, 'student', 1, '2026-09-06 10:00:00'),
 (3, 1, 'Year 3 Database Project Milestone 1', 'Please finalize your 3-person teams on the Project Board and submit ER diagrams before Week 6.', 3, 'student', 0, '2026-09-09 14:00:00'),
 (4, 1, 'Faculty Reminder: Official Course Material Uploads', 'Teachers uploading slides or lab manuals on materials.php will see their files automatically flagged Official and published immediately.', NULL, 'teacher', 0, '2026-09-05 09:30:00');
